@@ -94,7 +94,7 @@ DIMENSIONS: tuple[Dimension, ...] = (
     Dimension("ple_io", ("--ple-io",), ("direct", "mmap", "ram"),
               ("metal", "cuda", "hip", "sycl", "cpu"),
               "How the n-gram table is read: unbuffered SSD reads, mmap, or locked in RAM."),
-    Dimension("kv", ("--kv",), ("fp16", "int8", "q4_0", "k8v4"),
+    Dimension("kv", ("--kv",), ("fp16", "int8", "q4_0", "k8v4", "tq4", "tq35", "tq4p"),
               ("metal", "cuda", "hip", "sycl", "cpu"),
               "KV storage format. Lower precision is cheaper and slightly less exact."),
     Dimension("kv_grow", ("--kv-grow",), (False, True),

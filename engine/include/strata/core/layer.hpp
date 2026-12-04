@@ -224,8 +224,11 @@ struct QsaState {
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
-    /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
+    /// TurboQuant KV (`--kv tq4` / `tq35` / `tq4p`, kv_tq.hpp): 0=off, 1=tq4 (520 B/cell), 2=tq35 (460 B/cell),
+    /// 3=tq4p (588 B/cell). Uses k_q4/v_q4 for codes and k_scale/v_scale for fp16 norms (+ QJL gamma on K).
+    int kv_tq = 0;
+    /// K and V go through a rotation before they are stored (FWHT for Q4_0/INT8, RHWT R1=H*D1 for TurboQuant),
+    /// the queries too, and the output back.
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     int64_t n_pages = 0;
@@ -326,8 +329,14 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// TurboQuant KV (`--kv tq4`, `tq35`, `tq4p`, kv_tq.hpp): 0=off, 1=tq4, 2=tq35, 3=tq4p.
+void qsa_set_kv_tq(int mode);
+int qsa_kv_tq();
+/// The state's KV format for the block-moving functions of kv_stream.hpp.
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_tq == 1) return strata::kernels::kKvTq4Fmt;
+    if (st.kv_tq == 2) return strata::kernels::kKvTq35Fmt;
+    if (st.kv_tq == 3) return strata::kernels::kKvTq4PFmt;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }

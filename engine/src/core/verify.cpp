@@ -53,6 +53,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tq.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
@@ -2227,7 +2228,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* e = std::getenv("STRATA_DF_QB_Q4");
                     return e == nullptr || std::atoi(e) != 0;
                 }();
-                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
+                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && ((!st.kv_q4 && !st.kv_tq) || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
@@ -2239,7 +2240,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                    if (st.kv_tq != 0) rhwt256_fwd_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
+                    else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
                     fork(1);
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                               IQ * ID, N, IQ * ID, n, df_side_[1]);
@@ -2469,7 +2471,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, ns);
                             norm_rope_s(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, ns);
                         }
-                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
+                        if (st.kv_tq != 0) rhwt256_fwd_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);
+                        else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, ns);   // <Hq, Hk> = <q, k>
                     } else {
                         for (int t = tb; t < te; ++t) {
                             float* qc = qcur_ + t * NH * HD;
@@ -2484,7 +2487,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 }
                                 norm_rope_s(qc, wqn, (int) NH, (int) HD, pos_ + t * NH, ns);
                             }
-                            if (st.kv_rot) fwht256_inplace_cuda(qc, NH, ns);   // <Hq, Hk> = <q, k>
+                            if (st.kv_tq != 0) rhwt256_fwd_inplace_cuda(qc, NH, ns);
+                            else if (st.kv_rot) fwht256_inplace_cuda(qc, NH, ns);   // <Hq, Hk> = <q, k>
                         }
                     }
                     return true;
@@ -2519,7 +2523,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+                if (st.kv_tq != 0) {   // TurboQuant: randomized Hadamard R1 = H * D1
+                    rhwt256_fwd_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    rhwt256_fwd_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                } else if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
@@ -2533,7 +2540,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                    if (st.kv_tq != 0) {
+                        kv_append_tq_steps(st.kv_tq, st.k_q4, st.v_q4, st.k_scale, st.v_scale, st.page_table, step_b,
+                                           kStepCount, n, kc_b, vc_b, s, cs, &st.host);
+                    } else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         // #1188: a streamed state's host copy gets the window's cells too, as the per-token path below
                         // writes them - without it a block that was not resident when its cells were appended came
                         // back from the host copy without them, and free generation degenerated into repetition
@@ -2558,12 +2568,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
-                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_tq != 0 || st.kv_hybrid || st.kv_q4 || st.kv_int8));
                     const int m = t - first;
                     const int32_t* step_t = step_ + first * kStepCount;
                     const float* kc = kcur_ + first * NKV * HD;
                     const float* vc = vcur_ + first * NKV * HD;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                    if (st.kv_tq != 0) {
+                        if (m > 1)
+                            kv_append_tq_steps(st.kv_tq, st.k_q4, st.v_q4, st.k_scale, st.v_scale, st.page_table,
+                                               step_t, kStepCount, m, kc, vc, s, cs, &st.host);
+                        else
+                            kv_append_tq_step(st.kv_tq, st.k_q4, st.v_q4, st.k_scale, st.v_scale, st.page_table,
+                                              step_t, kc, vc, s, cs, &st.host);
+                    } else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too
                         if (m > 1) {
@@ -2770,7 +2787,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                if (st.kv_tq != 0) rhwt256_inv_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);
+                else if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else

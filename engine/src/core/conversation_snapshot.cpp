@@ -1,5 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tq.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -39,6 +40,10 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
+    if (st.kv_tq != 0 && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8 || st.kv_hybrid)) {
+        error = "conversation snapshot: TurboQuant KV cannot be a ring and needs distinct format flags";
+        return false;
+    }
     if (st.kv_hybrid && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8)) {   // a streamed one reads its host copy
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
@@ -46,16 +51,34 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     const auto s = strata::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
+        (st.kv_tq != 0 && g.head_dim != 256) ||
         (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+    if (st.kv_tq != 0) {
+        l = {qsa_kv_format(st), cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+        using conversation_detail::product;
+        if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                              strata::kernels::kv_tq_k_code_bytes_per_head(st.kv_tq)}) ||
+            !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                                strata::kernels::kv_tq_k_scale_u16_per_head(st.kv_tq) * 2}) ||
+            !product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                                    strata::kernels::kv_tq_v_code_bytes_per_head(st.kv_tq)}) ||
+            !product(l.value_scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                                      strata::kernels::kv_tq_v_scale_u16_per_head(st.kv_tq) * 2}) ||
+            !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+            error = "conversation snapshot: TurboQuant K/V byte count overflow";
+            return false;
+        }
+        return true;
+    }
+    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
@@ -85,6 +108,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
+    if (st.kv_tq != 0)
+        return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4,
+                host ? st.host.k_scale : st.k_scale, host ? st.host.v_scale : st.v_scale, st.idx_pooled};
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};

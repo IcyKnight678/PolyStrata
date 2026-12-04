@@ -363,7 +363,7 @@ def ssd_streaming_plan(memory_gb: float, ram_gb: float | None, vram_gb: float | 
 # discrete unlock (0-slot / dense-streaming / RAM+SSD cold tiers, never refusing or OOMing).
 UNSLOTH_TOTAL_EXPERT_PAIRS = 48 * 512     # 24,576 (layer, expert) pairs in Qwen3.8-Flash-Next
 UNSLOTH_MAX_EXPERT_MIB = 5.05             # worst-case Q8_0 outlier expert blob (used by uniform max_blob sizing)
-UNSLOTH_KV_BYTES_PER_TOK = {"fp16": 2112, "int8": 1056, "k8v4": 816, "q4_0": 576}   # 13 attention layers (12 QSA + draft)
+UNSLOTH_KV_BYTES_PER_TOK = {"fp16": 2112, "int8": 1056, "k8v4": 816, "q4_0": 576, "tq4": 520, "tq35": 460, "tq4p": 588}   # 13 attention layers (12 QSA + draft)
 UNSLOTH_ADAPT_MIN_COV = 0.15              # #4870 lower coverage bound for fast adaptive tier
 UNSLOTH_ADAPT_MAX_COV = 0.65              # #4870 upper coverage bound for fast adaptive tier
 

@@ -99,6 +99,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tq.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
@@ -1321,6 +1322,9 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv tq4|tq35|tq4p   TurboQuant KV (randomized Hadamard + Lloyd-Max [+ QJL on K]):\n"
+                 "                       tq4 = 520 B/cell (4-bit MSE), tq35 = 460 B/cell (3+1 QJL K, 3 V),\n"
+                 "                       tq4p = 588 B/cell (4+1 QJL K, 4 V); streams with --kv-resident\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -5120,8 +5124,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" &&
+        o.kv != "tq4" && o.kv != "tq35" && o.kv != "tq4p") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, tq4, tq35 or tq4p\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
@@ -5133,6 +5138,10 @@ int main(int argc, char** argv) {
     if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
         std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    strata::core::qsa_set_kv_tq(o.kv == "tq4" ? strata::kernels::kKvTq4
+                              : o.kv == "tq35" ? strata::kernels::kKvTq35
+                              : o.kv == "tq4p" ? strata::kernels::kKvTq4P
+                              : strata::kernels::kKvTqNone);
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;
@@ -7282,7 +7291,8 @@ int main(int argc, char** argv) {
             }
             const bool q4 = strata::core::qsa_kv_q4();
             const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
+            const int tq = strata::core::qsa_kv_tq();
+            const bool i8 = strata::core::qsa_kv_int8() && !q4 && tq == 0;
             std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
             for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
                 qs[(size_t) j].max_cells = o.max_context;
@@ -7291,6 +7301,7 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].kv_int8 = i8;
                 qs[(size_t) j].kv_q4 = q4;
                 qs[(size_t) j].kv_hybrid = hyb;
+                qs[(size_t) j].kv_tq = tq;
             }
             strata::core::SessionState ss{};
             ss.max_cells = o.max_context;
@@ -23755,7 +23766,12 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_tq != 0) {
+                        a = {{h ? st.host.k_q4 : st.k_q4, (int64_t) strata::kernels::kv_tq_k_code_bytes_per_head(st.kv_tq)},
+                             {h ? st.host.v_q4 : st.v_q4, (int64_t) strata::kernels::kv_tq_v_code_bytes_per_head(st.kv_tq)},
+                             {h ? st.host.k_scale : st.k_scale, (int64_t) strata::kernels::kv_tq_k_scale_u16_per_head(st.kv_tq) * 2},
+                             {h ? st.host.v_scale : st.v_scale, (int64_t) strata::kernels::kv_tq_v_scale_u16_per_head(st.kv_tq) * 2}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {
