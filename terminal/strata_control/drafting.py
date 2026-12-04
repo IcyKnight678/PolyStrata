@@ -614,35 +614,39 @@ def known_name_of_file(args: list[Any]) -> str | None:
         return None
 
 
-def pack_target(data_dir: str | Path | None = None) -> dict[str, Any]:
+def pack_target(data_dir: str | Path | None = None, pack: str | Path | None = None) -> dict[str, Any]:
     """What the drafter pack on this computer says it was made for (``hidden``, ``vocab``, ``taps`` from its ``cfg`` lines), else PACK_TARGET."""
     want = dict(PACK_TARGET)
+    candidates: list[Path] = []
+    if pack:
+        candidates.append(Path(pack))
     if data_dir:
         base = Path(data_dir) / FOLDER
-        for name in (TUNED_NAME, TUNED_BF16_NAME, CONVERTED_NAME, PACK_NAME):
-            try:
-                with open(base / name, "rb") as f:
-                    head = f.read(_PACK_HEAD)
-            except OSError:
-                continue
-            if len(head) < 12 or head[:4] != b"DF2P":
-                continue
-            (n,) = struct.unpack_from("<I", head, 8)
-            for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
-                parts = ln.split()
-                if len(parts) >= 3 and parts[0] == "cfg":
-                    try:
-                        if parts[1] in ("hidden", "vocab"):
-                            want[parts[1]] = int(parts[2])
-                        elif parts[1] == "taps":
-                            want["taps"] = tuple(int(x) for x in parts[2].split(","))
-                    except ValueError:
-                        pass
-            break
+        candidates.extend(base / name for name in (TUNED_NAME, TUNED_BF16_NAME, CONVERTED_NAME, PACK_NAME))
+    for path in candidates:
+        try:
+            with open(path, "rb") as f:
+                head = f.read(_PACK_HEAD)
+        except OSError:
+            continue
+        if len(head) < 12 or head[:4] != b"DF2P":
+            continue
+        (n,) = struct.unpack_from("<I", head, 8)
+        for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and parts[0] == "cfg":
+                try:
+                    if parts[1] in ("hidden", "vocab"):
+                        want[parts[1]] = int(parts[2])
+                    elif parts[1] == "taps":
+                        want["taps"] = tuple(int(x) for x in parts[2].split(","))
+                except ValueError:
+                    pass
+        break
     return want
 
 
-def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
+def file_fit(args: list[Any], data_dir: str | Path | None = None, pack: str | Path | None = None) -> str:
     """Is the model file in the engine arguments (``--native``) the one the drafter pack was made for? ``fits`` (Qwen3.8-Flash-Next's architecture, the pack's hidden size and
     vocabulary, more layers than the last tap), ``family`` (the same architecture, other sizes: a different model of that family), ``other`` (another architecture) or
     ``unknown`` (no file in the arguments, not a GGUF, or not readable)."""
@@ -652,7 +656,7 @@ def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
         return "unknown"
     if facts["arch"] != TARGET_ARCH:
         return "other"
-    want = pack_target(data_dir)
+    want = pack_target(data_dir, pack=pack or _flag_value(args, "--draft-model"))
     if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(want["taps"]) and facts["vocab"] in (None, want["vocab"]):
         return "fits"
     return "family"
@@ -1696,11 +1700,13 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     args = [str(a) for a in cfg.get("args") or []]
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
+    mine = cfg.get("user_args") or []
+    pinned_pack = _flag_value(mine, "--draft-model") or (_flag_value(args, "--draft-model") if _flag_value(args, "--draft") == "dflash2" else None)
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):
         # the name is not one setup writes: what the FILE is decides (a renamed Flash-Next file, a hand-written config, a feed model under its own name); Coder, NVFP4 and Swift stay out by name
-        fit = file_fit(args, data_dir) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
+        fit = file_fit(args, data_dir, pack=pinned_pack) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
     if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2"):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
@@ -1712,7 +1718,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if asked == "dflash2":
             cfg["args"] = strip_draft_flags(args)
             return Decision(asked, "mtp", NOT_SUPPORTED)
-        if fit == "family":                                       # a Qwen3.8-Flash-Next-family file the drafter was not made for (other sizes): the MTP, and the person is told
+        if fit == "family" and asked != "mtp":                    # a Qwen3.8-Flash-Next-family file the drafter was not made for (other sizes): the MTP, and the person is told
             cfg["args"] = strip_draft_flags(args)
             return Decision(asked, "mtp", NOT_SUPPORTED)
         return Decision(asked, "mtp")
@@ -1724,8 +1730,6 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     mode = cfg.get("drafting")
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
-    mine = cfg.get("user_args") or []
-    pinned_pack = _flag_value(mine, "--draft-model")
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
                                          drafter_here=vocab is not None and form != FORM_NONE and (_here(Path(pinned_pack)) if pinned_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
