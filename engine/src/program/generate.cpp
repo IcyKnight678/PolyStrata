@@ -3808,7 +3808,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
         bool qwen35 = false;
         try {
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
+            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1], /*allow_missing_tail=*/true).front());
             qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
@@ -5089,9 +5089,10 @@ int main(int argc, char** argv) {
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         try {
-            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
-            // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
-            o.native_shards = strata::gguf_split_paths(o.native_preset);
+            // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  When --ple-gguf supplies
+            // the PLE table separately (e.g. Unsloth engram mix-and-match), the final table-only shard may be absent.
+            const bool allow_missing_ple = !o.ple_gguf.empty() && !o.no_ple;
+            o.native_shards = strata::gguf_split_paths(o.native_preset, allow_missing_ple);
             // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
             // with a message that says so, before anything else about the file is judged
             {
@@ -5105,7 +5106,7 @@ int main(int argc, char** argv) {
             // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
             // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
             {
-                const strata::GgufModel model(o.native_shards);
+                const strata::GgufModel model(o.native_shards, allow_missing_ple);
                 if (o.ple_gguf.empty() && !o.no_ple) {
                     size_t at = 0;
                     if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
@@ -5286,8 +5287,10 @@ int main(int argc, char** argv) {
     }
     if (!o.native_head_gguf.empty()) {
         try {
-            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : strata::gguf_split_paths(o.native_head_gguf);
+            const bool allow_missing_ple = !o.ple_gguf.empty() && !o.no_ple;
+            o.native_head_shards = o.native_head_gguf == o.native_preset
+                                       ? o.native_shards
+                                       : strata::gguf_split_paths(o.native_head_gguf, allow_missing_ple);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
             return 2;

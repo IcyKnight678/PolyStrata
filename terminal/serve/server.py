@@ -4969,7 +4969,8 @@ class Service:
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
-        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling" else None)
+        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
+                        else "qwen4" if getattr(self.template, "_is_qwen4", False) else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
         # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
@@ -11305,7 +11306,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling" else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
+                       else "qwen4" if getattr(svc.template, "_is_qwen4", False) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         requested = cfg.get("parallel")

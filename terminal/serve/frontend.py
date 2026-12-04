@@ -71,6 +71,7 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+        self._is_qwen4 = "Supported efforts are xhigh, high, low and off." in self.source
         self._has_last_query = "last_query_index" in self.source
         self._has_emit_effort = "emit_thinking_effort" in self.source
         self._has_add_vision_id = "add_vision_id" in self.source
@@ -94,6 +95,18 @@ class ChatTemplate:
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
+        elif self._is_qwen4 and kwargs:
+            # Qwen4's template accepts ('xhigh', 'high', 'low', 'off') and raises on 'medium' or 'none'.
+            eff = kwargs.get("reasoning_effort")
+            if isinstance(eff, str) and eff not in ("xhigh", "high", "low", "off"):
+                kwargs = dict(kwargs)
+                if eff in ("none", "minimal", "disabled", "false"):
+                    kwargs.pop("reasoning_effort", None)
+                    kwargs["enable_thinking"] = False
+                elif eff == "medium":
+                    kwargs["reasoning_effort"] = "high"
+                elif eff in ("max", "maximum"):
+                    kwargs["reasoning_effort"] = "xhigh"
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -181,6 +194,8 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 _EFFORT_QWEN = dict(EFFORT)
+_EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                 "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
@@ -199,6 +214,9 @@ def use_family(family: str | None) -> None:
         return
     if family == "inkling":
         EFFORT.update(_EFFORT_INKLING)
+        return
+    if family == "qwen4":
+        EFFORT.update(_EFFORT_QWEN4)
         return
     EFFORT.update(_EFFORT_QWEN)
 

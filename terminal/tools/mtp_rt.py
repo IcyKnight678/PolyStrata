@@ -68,13 +68,174 @@ def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
     return out
 
 
+def _to_f32(raw: np.ndarray, ttype: str) -> np.ndarray:
+    if ttype == "F32":
+        return np.ascontiguousarray(raw).view(np.float32)
+    if ttype == "F16":
+        return np.ascontiguousarray(raw).view(np.float16).astype(np.float32)
+    if ttype == "BF16":
+        return (np.ascontiguousarray(raw).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    return gguf.quants.dequantize(raw, gguf.GGMLQuantizationType[ttype]).astype(np.float32).reshape(-1)
+
+
+def _to_bf16(f32: np.ndarray) -> bytes:
+    return gguf.quants.quantize(np.ascontiguousarray(f32, dtype=np.float32), gguf.GGMLQuantizationType.BF16).tobytes()
+
+
+def extract_from_model_gguf(gguf_path: Path, out: Path) -> int:
+    """Extract an in-file qwen4exp MTP block (blk.<n_trunk>.*) directly from a model GGUF shard into mtp/rt."""
+    import gguf_reader as G
+    g = G.GGUFFile(gguf_path)
+    md = g.metadata
+    arch = md.get("general.architecture")
+    if arch != "qwen4exp":
+        raise ValueError(f"{gguf_path.name}: expected general.architecture == 'qwen4exp', got {arch!r}")
+    bc = int(md["qwen4exp.block_count"])
+    n_mtp = int(md.get("qwen4exp.nextn_predict_layers", 0))
+    if n_mtp < 1:
+        raise ValueError(f"{gguf_path.name}: qwen4exp.nextn_predict_layers is {n_mtp}, no in-file MTP block")
+    il = bc - n_mtp
+    n_embd = int(md["qwen4exp.embedding_length"])
+    n_ff = int(md["qwen4exp.expert_feed_forward_length"])
+    n_expert = int(md["qwen4exp.expert_count"])
+    hc = int(md.get("qwen4exp.hyper_connection.count", 4))
+    hc_lr = int(md.get("qwen4exp.hyper_connection.low_rank", 256))
+    hc_dim = hc * n_embd
+
+    tens = {t.name: t for t in g.tensors}
+    mm = np.memmap(gguf_path, dtype=np.uint8, mode="r")
+
+    def tbytes(name: str) -> np.ndarray:
+        t = tens[name]
+        n = t.expected_bytes()
+        return mm[g.data_start + t.offset: g.data_start + t.offset + n]
+
+    prefix = f"blk.{il}."
+    # ---- 1. Routed experts -> native experts.bin + experts.txt
+    tg = tens[prefix + "ffn_gate_exps.weight"]
+    tu = tens[prefix + "ffn_up_exps.weight"]
+    td = tens[prefix + "ffn_down_exps.weight"]
+    if tg.type_id != tu.type_id:
+        raise ValueError(f"MTP layer {il}: gate ({tg.type_name}) and up ({tu.type_name}) types differ")
+    gu_type, d_type = tg.type_id, td.type_id
+    g_raw = tbytes(tg.name).reshape(n_expert, -1)
+    u_raw = tbytes(tu.name).reshape(n_expert, -1)
+    d_raw = tbytes(td.name).reshape(n_expert, -1)
+    blob_bytes = g_raw.shape[1] + u_raw.shape[1] + d_raw.shape[1]
+    with open(out / "experts.bin", "wb") as f:
+        for e in range(n_expert):
+            f.write(g_raw[e].tobytes())
+            f.write(u_raw[e].tobytes())
+            f.write(d_raw[e].tobytes())
+    (out / "experts.txt").write_text(
+        f"format native\n"
+        f"gu_type {gu_type}\n"
+        f"d_type {d_type}\n"
+        f"n_expert {n_expert}\n"
+        f"n_embd {n_embd}\n"
+        f"n_ff {n_ff}\n"
+        f"blob_bytes {blob_bytes}\n",
+        encoding="utf-8",
+    )
+    exp_bytes = n_expert * blob_bytes
+
+    # ---- 2. Dense tensors -> dense.bin + dense.txt
+    # Note: llama.cpp's GGUF converter already folded GemmaRMSNorm (1 + w) into every F32 norm tensor!
+    items: list[tuple[str, str, int, int, bytes]] = []
+
+    def add_f32(dst_name: str, src_name: str):
+        t = tens[src_name]
+        arr = _to_f32(tbytes(src_name), t.type_name).astype("<f4")
+        items.append((dst_name, "f32", 1, arr.size, arr.tobytes()))
+
+    def add_mat(dst_name: str, f32_2d: np.ndarray, kind: str):
+        rows, cols = f32_2d.shape
+        raw = q8_0(f32_2d) if kind == "q8_0" else _to_bf16(f32_2d)
+        items.append((dst_name, kind, rows, cols, raw))
+
+    def load_2d(src_name: str) -> np.ndarray:
+        t = tens[src_name]
+        ne0, ne1 = int(t.shape[0]), int(t.shape[1])
+        return _to_f32(tbytes(src_name), t.type_name).reshape(ne1, ne0)
+
+    # Norms (already 1+w folded in GGUF)
+    add_f32("pre_fc_norm_embedding.weight", prefix + "nextn.enorm.weight")
+    add_f32("pre_fc_norm_hidden.weight", prefix + "nextn.hnorm.weight")
+    add_f32("attn_hyper_connection.hc_norm.weight", prefix + "hc_attn_norm.weight")
+    add_f32("mlp_hyper_connection.hc_norm.weight", prefix + "hc_ffn_norm.weight")
+    add_f32("hyper_connection_mixer.hc_norm.weight", prefix + "nextn.hc_head_norm.weight")
+    add_f32("self_attn.q_norm.weight", prefix + "attn_q_norm.weight")
+    add_f32("self_attn.k_norm.weight", prefix + "attn_k_norm.weight")
+
+    # eh_proj [2*n_embd, n_embd] in GGUF -> (n_embd, 2*n_embd): cols [:n_embd] = fc_embedding, cols [n_embd:] = fc_hidden
+    eh = load_2d(prefix + "nextn.eh_proj.weight")
+    assert eh.shape == (n_embd, 2 * n_embd), eh.shape
+    add_mat("fc_embedding.weight", eh[:, :n_embd], "q8_0")
+    add_mat("fc_hidden.weight", eh[:, n_embd:], "q8_0")
+
+    # Attention & shared expert projections (Q8_0)
+    for dst_name, src_suf in (
+        ("self_attn.q_proj.weight", "attn_q.weight"),
+        ("self_attn.k_proj.weight", "attn_k.weight"),
+        ("self_attn.v_proj.weight", "attn_v.weight"),
+        ("self_attn.o_proj.weight", "attn_output.weight"),
+        ("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight"),
+        ("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight"),
+        ("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight"),
+    ):
+        add_mat(dst_name, load_2d(prefix + src_suf), "q8_0")
+
+    # Hyper-connection projections (BF16; handle both fused *_down_inject and separate *_down / *_inject)
+    for hc_dst, hc_src in (("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn")):
+        fused_name = prefix + f"{hc_src}_down_inject.weight"
+        if fused_name in tens:
+            di = load_2d(fused_name)
+            assert di.shape == (hc_lr + hc, hc_dim), di.shape
+            add_mat(f"{hc_dst}.input_mix_weight_down.weight", di[:hc_lr], "bf16")
+            add_mat(f"{hc_dst}.block_inject_weight.weight", di[hc_lr:], "bf16")
+        else:
+            add_mat(f"{hc_dst}.input_mix_weight_down.weight", load_2d(prefix + f"{hc_src}_down.weight"), "bf16")
+            add_mat(f"{hc_dst}.block_inject_weight.weight", load_2d(prefix + f"{hc_src}_inject.weight"), "bf16")
+        add_mat(f"{hc_dst}.input_mix_weight_up.weight", load_2d(prefix + f"{hc_src}_up.weight"), "bf16")
+
+    # Final HC mixer (BF16)
+    add_mat("hyper_connection_mixer.input_mix_weight_down.weight", load_2d(prefix + "nextn.hc_head_down.weight"), "bf16")
+    add_mat("hyper_connection_mixer.input_mix_weight_up.weight", load_2d(prefix + "nextn.hc_head_up.weight"), "bf16")
+
+    # Routers (BF16)
+    add_mat("mlp.gate.weight", load_2d(prefix + "ffn_gate_inp.weight"), "bf16")
+    sh_gate = _to_f32(tbytes(prefix + "ffn_gate_inp_shexp.weight"), tens[prefix + "ffn_gate_inp_shexp.weight"].type_name)
+    add_mat("mlp.shared_expert_gate.weight", sh_gate.reshape(1, n_embd), "bf16")
+
+    lines = []
+    off = 0
+    with open(out / "dense.bin", "wb") as f:
+        for name, kind, rows, cols, raw in items:
+            pad = (-off) % 256
+            f.write(b"\0" * pad)
+            off += pad
+            f.write(raw)
+            lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw)}")
+            off += len(raw)
+    (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"extracted blk.{il} MTP: experts.bin {exp_bytes} B [native {tg.type_name}/{td.type_name}], "
+          f"dense.bin {off} B, {len(lines)} tensors -> {out}")
+    for l in lines:
+        print("  " + l)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--from-model-gguf", action="store_true",
+                    help="extract in-file blk.<n_trunk>.* MTP tensors directly from a qwen4exp model GGUF")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.from_model_gguf:
+        return extract_from_model_gguf(Path(a.gguf), out)
     r = gguf.GGUFReader(a.gguf)
     tens = {t.name: t for t in r.tensors}
     gu_t = tens["mtp.layers.0.mlp.experts.gate_up_proj"]

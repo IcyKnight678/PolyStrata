@@ -145,7 +145,7 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
-    def __init__(self, first: pathlib.Path):
+    def __init__(self, first: pathlib.Path, allow_missing_ple: bool = False):
         import re
         m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
         paths = [first]
@@ -153,13 +153,23 @@ class Model:
             total = int(m.group(2))
             paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total))
                      for i in range(1, total + 1)]
-        missing = [str(p) for p in paths if not p.is_file()]
+        missing = [p for p in paths if not p.is_file()]
+        omitted_tail = False
         if missing:
-            raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(missing))
+            # Allow omitting the final shard when it is a standalone PLE table shard (e.g. Unsloth
+            # Qwen4 engram mix-and-match where --ple-gguf supplies another engram table).
+            if allow_missing_ple and len(paths) >= 2 and missing == [paths[-1]]:
+                paths = paths[:-1]
+                omitted_tail = True
+            else:
+                raise FileNotFoundError("missing model shards (wait for the download): " +
+                                        ", ".join(str(p) for p in missing))
         self.paths = paths
         self.files = [G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
-        check_split(self.files)
+        check_split(self.files, allow_missing_ple=omitted_tail)
+        if omitted_tail:
+            print("note: omitted final table-only shard %s (pass --ple-gguf at run time)" % missing[0].name)
         self.where = {}
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
@@ -176,28 +186,33 @@ class Model:
         return tensor_bytes(mm, g, t)
 
 
-def check_split(files) -> None:
+def check_split(files, allow_missing_ple: bool = False) -> None:
     """The split keys, as the engine checks them (strata::GgufModel): shard 1 carries the metadata, and every shard
     declares split.count / split.no (and split.tensors.count) consistently - a shard of another model, or a shard
     renamed into the family, is refused rather than mixed in."""
     n = len(files)
     meta0 = files[0].metadata
+    total = meta0.get("split.tensors.count")
     if n == 1:
-        if int(meta0.get("split.count", 1)) > 1:
+        sc = int(meta0.get("split.count", 1))
+        if sc > 1:
+            if allow_missing_ple and sc == 2 and total is not None and len(files[0].tensors) + 1 == total:
+                return
             raise ValueError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
                              "-00001-of-0000N.gguf to find the others by")
         return
     if "general.architecture" not in meta0:
         raise ValueError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                          "carries the metadata")
-    total = meta0.get("split.tensors.count")
+    expected_count = n + 1 if (allow_missing_ple and meta0.get("split.count") == n + 1) else n
     for i, g in enumerate(files):
         md = g.metadata
-        if md.get("split.count") != n or md.get("split.no") != i or \
+        if md.get("split.count") != expected_count or md.get("split.no") != i or \
                 (total is not None and md.get("split.tensors.count") != total):
-            raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
+            raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {expected_count} of this model "
                              "(split.count / split.no / split.tensors.count)")
-    if total is not None and sum(len(g.tensors) for g in files) != total:
+    missing_ple = 1 if expected_count == n + 1 else 0
+    if total is not None and sum(len(g.tensors) for g in files) + missing_ple != total:
         raise ValueError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
                          f"split.tensors.count is {total}")
 
@@ -276,16 +291,87 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
+def trunk_layer_count(meta: dict) -> int | None:
+    """Trunk layer count excluding in-file MTP blocks (e.g. Qwen4-35B-A3B: block_count=41, nextn_predict_layers=1 -> 40)."""
+    arch = meta.get("general.architecture")
+    if not isinstance(arch, str):
+        return None
+    bc = meta.get(arch + ".block_count")
+    if not isinstance(bc, int) or bc <= 0:
+        return None
+    mtp = meta.get(arch + ".nextn_predict_layers", 0)
+    if not isinstance(mtp, int) or mtp < 0 or mtp >= bc:
+        return bc
+    return bc - mtp
+
+
+def is_mtp_layer_tensor(name: str, n_trunk: int | None) -> bool:
+    if n_trunk is None or not name.startswith("blk."):
+        return False
+    parts = name.split(".", 2)
+    return len(parts) >= 3 and parts[1].isdigit() and int(parts[1]) >= n_trunk
+
+
+def fused_split_spec(name: str, shape: tuple[int, ...], meta: dict):
+    """For Qwen4 fused GGUF projections (rows stacked along ne1), return [(out_name, rows), ...] or None."""
+    if len(shape) != 2 or not name.startswith("blk."):
+        return None
+    arch = meta.get("general.architecture", "qwen4exp")
+    p = arch + "."
+    parts = name.split(".", 2)
+    if len(parts) != 3:
+        return None
+    prefix, suffix = f"{parts[0]}.{parts[1]}.", parts[2]
+    ne1 = int(shape[1])
+    if suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        hc = int(meta.get(p + "hyper_connection.count", 4))
+        hc_lr = int(meta.get(p + "hyper_connection.low_rank", ne1 - hc))
+        if hc_lr + hc != ne1:
+            raise ValueError(f"{name}: shape {shape} does not match hc_lr={hc_lr} + hc={hc}")
+        stem = suffix[:-len("_down_inject.weight")]
+        return [(prefix + stem + "_down.weight", hc_lr), (prefix + stem + "_inject.weight", hc)]
+    if suffix == "ssm_beta_alpha.weight":
+        v_heads = int(meta.get(p + "ssm.time_step_rank", ne1 // 2))
+        if 2 * v_heads != ne1:
+            raise ValueError(f"{name}: shape {shape} does not match 2 * ssm.time_step_rank={2 * v_heads}")
+        return [(prefix + "ssm_beta.weight", v_heads), (prefix + "ssm_alpha.weight", v_heads)]
+    if suffix == "attn_qkv_gate.weight":
+        val_dim = int(meta.get(p + "ssm.inner_size", 0))
+        qkv_dim = ne1 - val_dim
+        if val_dim <= 0 or qkv_dim <= 0:
+            raise ValueError(f"{name}: shape {shape} does not match ssm.inner_size={val_dim}")
+        return [(prefix + "attn_qkv.weight", qkv_dim), (prefix + "attn_gate.weight", val_dim)]
+    return None
+
+
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    files = getattr(model, "files", None)
+    meta0 = files[0].metadata if files else {}
+    n_trunk = trunk_layer_count(meta0)
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or is_mtp_layer_tensor(t.name, n_trunk):
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
+        splits = fused_split_spec(name, t.shape, meta0)
+        if splits is not None:
+            ne0 = int(t.shape[0])
+            row_bytes = t.expected_bytes() // int(t.shape[1])
+            row_off = 0
+            for out_name, n_rows in splits:
+                form = form_of(out_name)
+                native = t.type_name not in FLOAT and (form is None or (
+                    out_name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+                if t.type_name not in FLOAT and not native and not compat_bf16:
+                    problems.append(f"{out_name} (from {name}) is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+                todo.append((out_name, g, t, mm, p, native, (ne0, n_rows),
+                             (row_off * row_bytes, (row_off + n_rows) * row_bytes)))
+                row_off += n_rows
+            continue
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
         form = form_of(name)
@@ -293,7 +379,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        todo.append((name, g, t, mm, p, native, None, None))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -305,14 +391,16 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        for name, g, t, mm, p, native, shape_override, byte_slice in todo:
+            ne0 = int(shape_override[0]) if shape_override is not None else int(t.shape[0])
+            ne1 = int(shape_override[1]) if shape_override is not None else (int(t.shape[1]) if len(t.shape) > 1 else 0)
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if byte_slice is not None:
+                raw = raw[byte_slice[0]:byte_slice[1]]
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -329,7 +417,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -437,7 +525,9 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
+    files = getattr(model, "files", None)
+    n_trunk = trunk_layer_count(files[0].metadata) if files else None
+    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight") and not is_mtp_layer_tensor(n, n_trunk)]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
@@ -606,6 +696,8 @@ def main() -> int:
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+    ap.add_argument("--allow-missing-ple", action="store_true",
+                    help="allow omitting the final table-only PLE shard (when passing an external --ple-gguf)")
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
@@ -622,7 +714,7 @@ def main() -> int:
 
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
-    model = Model(src)
+    model = Model(src, allow_missing_ple=a.allow_missing_ple)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
