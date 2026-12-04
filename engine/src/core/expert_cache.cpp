@@ -98,19 +98,21 @@ namespace {
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 size_t device_free_bytes() {
     size_t free_b = 0, total_b = 0;
-    if (const cudaError_t e = cudaMemGetInfo(&free_b, &total_b); e != cudaSuccess) {
+    const cudaError_t meminfo_e = cudaMemGetInfo(&free_b, &total_b);
+    const bool meminfo_ok = (meminfo_e == cudaSuccess);
+    if (!meminfo_ok) {
         // #5708: a failed query is not a full card.  It still counts as nothing free (the callers size from it), but the
         // engine says why, once per kind of error, so a "0.00 GiB free" after it is not read as a measurement; the error
         // is taken off the thread's last-error state so a later check does not report it as its own.
         free_b = 0;
         (void) cudaGetLastError();
         static std::atomic<int> said{(int) cudaSuccess};
-        if (said.exchange((int) e) != (int) e)
+        if (said.exchange((int) meminfo_e) != (int) meminfo_e)
             // the error's text and number: cudaGetErrorName is not in every build's runtime layer (the Mac's
             // metal_compat, the HIP shim)
             std::fprintf(stderr, "strata: the free graphics memory could not be read (%s, error %d); the expert cache "
                                  "counts it as none free, so it may start with no GPU slots. If this repeats, restart "
-                                 "the computer.\n", cudaGetErrorString(e), (int) e);
+                                 "the computer.\n", cudaGetErrorString(meminfo_e), (int) meminfo_e);
     }
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
     // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
@@ -153,7 +155,11 @@ size_t device_free_bytes() {
 #if defined(STRATA_EC_NVML_FREE)
     static const bool device_wide = [] {
         const char* v = std::getenv("STRATA_VRAM_FREE");
-        return v != nullptr && std::strcmp(v, "device") == 0;
+        // Default ON on Windows NVIDIA WDDM: cudaMemGetInfo ignores other processes before allocation and drops
+        // to a false 0 MiB cliff once a large allocation exceeds ~4.5 GiB even with GiB of physical VRAM free.
+        // STRATA_VRAM_FREE=process (or 0) restores CUDA-only reporting.
+        if (v == nullptr || v[0] == '\0') return true;
+        return std::strcmp(v, "device") == 0 || std::strcmp(v, "1") == 0;
     }();
     if (device_wide) {
         size_t nvml_b = 0;
@@ -168,7 +174,7 @@ size_t device_free_bytes() {
                 std::fprintf(stderr, "strata generate: STRATA_VRAM_FREE=device: NVML did not answer (nvml.dll); free "
                                      "VRAM stays CUDA's figure for this process\n");
         }
-        if (got) free_b = std::min(free_b, nvml_b);
+        if (got) free_b = (free_b == 0 && meminfo_ok) ? nvml_b : std::min(free_b, nvml_b);
     }
 #endif
     return free_b;

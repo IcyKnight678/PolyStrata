@@ -701,15 +701,67 @@ struct SwapHome {
     cudaStream_t stream;
     int dev;
 };
+struct AdaptD2hFence {
+    int mode = 0;   // 0: sync inside resident_stage_swaps; 1: sync event pre-window; 2: lazy spin on pinned flag
+    cudaEvent_t ev = nullptr;
+    volatile int32_t* h_flag = nullptr;
+    int32_t* d_one = nullptr;
+    bool pending = false;
+
+    void init(bool allow) {
+        static const int env_mode = [] {
+            const char* e = std::getenv("STRATA_ADAPT_ASYNC_D2H");
+            return e != nullptr && e[0] != '\0' ? std::max(0, std::min(2, std::atoi(e))) : 2;
+        }();
+        mode = allow ? env_mode : 0;
+        if (mode == 0) return;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            mode = 0;
+            return;
+        }
+        if (mode == 2) {
+            void* hp = nullptr;
+            int32_t* dp = nullptr;
+            const int32_t one = 1;
+            if (cudaHostAlloc(&hp, 64, cudaHostAllocPortable) == cudaSuccess &&
+                cudaMalloc((void**) &dp, sizeof(int32_t)) == cudaSuccess &&
+                cudaMemcpy(dp, &one, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess) {
+                h_flag = (volatile int32_t*) hp;
+                *h_flag = 1;
+                d_one = dp;
+            } else {
+                (void) cudaGetLastError();
+                if (hp != nullptr) (void) cudaFreeHost(hp);
+                if (dp != nullptr) (void) cudaFree(dp);
+                mode = 1;
+            }
+        }
+    }
+    void wait_before_window() {
+        if (pending && mode == 1 && ev != nullptr) {
+            (void) cudaEventSynchronize(ev);
+            pending = false;
+        }
+    }
+    void clear() { pending = false; }
+    ~AdaptD2hFence() {
+        if (ev != nullptr) (void) cudaEventDestroy(ev);
+        if (h_flag != nullptr) (void) cudaFreeHost((void*) h_flag);
+        if (d_one != nullptr) (void) cudaFree(d_one);
+    }
+};
 template <class Swap, class Locate>
 bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
-                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
+                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate,
+                          AdaptD2hFence* fence = nullptr) {
     if (!src.complement_ready() || swaps.empty()) return true;
     struct Staged { int32_t layer, in, out; int64_t q; };
     std::vector<Staged> staged;
     std::vector<SwapHome> used;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
+    if (fence != nullptr && fence->mode == 2 && fence->h_flag != nullptr) *fence->h_flag = 0;
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
         const int64_t q = (int64_t) staged.size();
@@ -733,11 +785,37 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         kept.push_back(s);
     }
     if (!staged.empty()) {
-        for (const SwapHome& u : used) {
-            const strata::core::OnDevice on(u.dev);
-            if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "strata: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
-                return false;
+        const bool async_d2h = fence != nullptr && fence->mode > 0 && used.size() == 1 && used[0].dev < 0 &&
+                               src.exchange_pinned();
+        bool fenced = false;
+        if (async_d2h) {
+            if (fence->mode == 2 && fence->h_flag != nullptr && fence->d_one != nullptr) {
+                if (cudaMemcpyAsync((void*) fence->h_flag, fence->d_one, sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, used[0].stream) == cudaSuccess) {
+                    src.set_d2h_fence(fence->h_flag, 1);
+                    fence->pending = true;
+                    fenced = true;
+                } else {
+                    (void) cudaGetLastError();
+                    *fence->h_flag = 1;
+                }
+            } else if (fence->mode == 1 && fence->ev != nullptr) {
+                if (cudaEventRecord(fence->ev, used[0].stream) == cudaSuccess) {
+                    fence->pending = true;
+                    fenced = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        if (!fenced) {
+            if (fence != nullptr && fence->h_flag != nullptr) *fence->h_flag = 1;
+            for (const SwapHome& u : used) {
+                const strata::core::OnDevice on(u.dev);
+                if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
+                    std::fprintf(stderr, "strata: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
+                    return false;
+                }
             }
         }
         for (const Staged& x : staged)
@@ -746,6 +824,8 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
                              (int) x.in, (int) x.out);
                 return false;
             }
+    } else if (fence != nullptr && fence->h_flag != nullptr) {
+        *fence->h_flag = 1;
     }
     swaps.swap(kept);
     return true;
@@ -4408,10 +4488,12 @@ int main(int argc, char** argv) {
         } else (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
     strata::core::apply_parallel_defaults_cuda(true, o.batch);
+#endif
     strata::core::apply_gdn_defaults_cuda(true);   // STRATA_GDN_TC=1, STRATA_GDN_CONVL2=2 (owner yes 2026-11-07; was the launcher's GDN_STACK_CUDA)
 #endif
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
@@ -9623,6 +9705,15 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             free_b = strata::core::device_free_bytes(); (void) total_b;
+#if defined(_WIN32)
+            // WDDM updates DXGI/CUDA free-memory budgets asynchronously right after a multi-GiB cudaMemset or
+            // cudaFree; a transient 0 MiB read would otherwise trigger repeated false shrinks (-2+ GiB wasted).
+            if (wddm_discrete && free_b < ((size_t) 16 << 20)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                cudaDeviceSynchronize();
+                free_b = strata::core::device_free_bytes();
+            }
+#endif
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b;
@@ -9642,6 +9733,12 @@ int main(int argc, char** argv) {
                                  "shrinking the expert cache by %lld MiB\n", (long long) (free_b >> 20), (long long) (want >> 20),
                          o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20), (long long) (give >> 20));
             xcache.close();
+#if defined(_WIN32)
+            if (wddm_discrete) {
+                cudaDeviceSynchronize();
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            }
+#endif
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)
@@ -15110,6 +15207,7 @@ int main(int argc, char** argv) {
             }
             return r;
         };
+        AdaptD2hFence d2h_fence;
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) {
@@ -15131,6 +15229,7 @@ int main(int argc, char** argv) {
             for (auto& st : stages) st->adapt_live = false;
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
+            d2h_fence.clear();
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
@@ -15250,6 +15349,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: the adaptive tier's evictions reach the device's table before the next "
                                      "window (STRATA_ADAPT_EVICT_SYNC=0: when its copies land)\n");
         }
+        d2h_fence.init(!aov && !multi_gpu && !pipe && !piped_groups && !peer.valid() && !remote_opt && o.batch == 0);
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
@@ -15314,7 +15414,7 @@ int main(int argc, char** argv) {
                 }
                 return {&xcache, adapt_stream, -1};
             };
-            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
+            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of, &d2h_fence)) return false;
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
@@ -15411,7 +15511,7 @@ int main(int argc, char** argv) {
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
-            if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
+            if ((aov && agate.hland != nullptr || d2h_fence.pending) && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
             (void) main_live;
             for (auto& st : stages)
                 if (st->adapt_live) {
@@ -22738,6 +22838,21 @@ int main(int argc, char** argv) {
                     }
                 }
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
+                // Zero-IO stage-cache -> resident RAM promotion: hot file-tier experts already read into stage_buf_
+                // replace untouched cold slots of the same layer in the RAM complement with zero extra SSD I/O.
+                static const bool ram_stage_promote = [] {
+                    const char* e = std::getenv("STRATA_RAM_STAGE_PROMOTE");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                static const float ram_stage_min_u = [] {
+                    const char* e = std::getenv("STRATA_RAM_STAGE_MIN_U");
+                    return e != nullptr ? (float) std::max(0.5, std::atof(e)) : 1.0f;
+                }();
+                if (ram_stage_promote && !first_window && !drive.d.usage.empty() && src.complement_ready() &&
+                    src.unbuffered() && !multi_gpu && !peer.valid() && !remote_opt && o.batch == 0 &&
+                    (!ajob || astate == AState::Idle)) {
+                    (void) src.promote_staged_to_resident(drive.d.usage.data(), host_res.data(), ram_stage_min_u);
+                }
                 // STRATA_RAM_ADAPT=<n> (opt-in, the resident RAM mode on one GPU): the RAM copy is chosen once, at
                 // start, so an expert it does not hold is read from the file every time the conversation routes to
                 // it.  With this, before a window and while no adaptive round is in flight, up to n experts the windows
@@ -22892,6 +23007,7 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                d2h_fence.wait_before_window();
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -24571,6 +24687,8 @@ int main(int argc, char** argv) {
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        AdaptD2hFence d2h_fence;
+        d2h_fence.init(!multi_gpu && !peer.valid() && !remote_opt);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
@@ -24587,6 +24705,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: PENDING landed, %zu experts become resident\n", pending.size());
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
+            d2h_fence.clear();
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
@@ -24650,7 +24769,8 @@ int main(int argc, char** argv) {
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
-                                      [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
+                                      [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; },
+                                      &d2h_fence)) {
                 std::fprintf(stderr, "strata generate: an adaptive refill failed (copying evicted experts back)\n");
                 return false;
             }
@@ -24700,7 +24820,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                 return false;
             }
-            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (!swaps.empty()) {
+                cudaEventRecord(adapt_ev, adapt_stream);
+                if (d2h_fence.pending) (void) cudaStreamQuery(adapt_stream);
+            }
             if (trace_adapt)
                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
@@ -25006,6 +25129,20 @@ int main(int argc, char** argv) {
             // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (adapt_nowait()) apply_pending(false);
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
+            {
+                static const bool ram_stage_promote = [] {
+                    const char* e = std::getenv("STRATA_RAM_STAGE_PROMOTE");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                static const float ram_stage_min_u = [] {
+                    const char* e = std::getenv("STRATA_RAM_STAGE_MIN_U");
+                    return e != nullptr ? (float) std::max(0.5, std::atof(e)) : 1.0f;
+                }();
+                if (ram_stage_promote && !first_window && !drive.d.usage.empty() && src.complement_ready() &&
+                    src.unbuffered() && !multi_gpu && !peer.valid() && !remote_opt) {
+                    (void) src.promote_staged_to_resident(drive.d.usage.data(), host_res.data(), ram_stage_min_u);
+                }
+            }
             if (!drive.d.fetch_log.empty()) {   // STRATA_ADAPT_FETCH_VERIFY: each admitted slot read back
                 static int64_t checked = 0, bad = 0;
                 cudaDeviceSynchronize();
@@ -25032,6 +25169,7 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            d2h_fence.wait_before_window();
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
@@ -25227,9 +25365,9 @@ int main(int argc, char** argv) {
                         "no activation published\n", "residency check", (long long) res_windows,
                         (long long) res_bad_windows, (long long) res_bad, (long long) drive.d.stale_x);
         if (src.complement_ready())
-            std::printf("%-24s %.2f GiB of experts in RAM, %lld exchanged with the VRAM tier, %lld blob reads from "
-                        "the file\n", "resident RAM", (double) src.resident_bytes() / 1073741824.0,
-                        (long long) src.exchanges(), (long long) src.file_reads());
+            std::printf("%-24s %.2f GiB of experts in RAM, %lld exchanged with the VRAM tier, %lld promoted from stage, "
+                        "%lld blob reads from the file\n", "resident RAM", (double) src.resident_bytes() / 1073741824.0,
+                        (long long) src.exchanges(), (long long) src.ram_staged(), (long long) src.file_reads());
         if (srcp == &src) {  // CS-T: the RAM and file tiers (the GPU cache's share is the hit rate above)
             const double fms = src.file_ms() - fms0, fmb = (double) (src.file_blob_bytes() - fbytes0) / 1e6;
             std::printf("%-24s decode: RAM %lld blobs, files %lld blobs, %.1f MB read from the files (%.2f MB/round, "

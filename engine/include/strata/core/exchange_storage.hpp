@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <cstdint>
@@ -166,6 +167,20 @@ public:
         experts_[in].store(kAbsent, std::memory_order_release);
         ++exchanges_;
         avoided_bytes_ += bytes;
+        return true;
+    }
+
+    // Window-boundary zero-IO promotion: overwrites cold resident expert `out`'s buffer with `src`
+    // and transfers slot ownership to `in` (same layer / exact same block size).
+    bool replace_resident(size_t out, size_t in, const uint8_t* src, size_t bytes) {
+        if (out >= expert_count_ || in >= expert_count_ || out == in || !src) return false;
+        const size_t slot = experts_[out].load(std::memory_order_acquire);
+        if (slot == kAbsent || experts_[in].load(std::memory_order_acquire) != kAbsent ||
+            buffer_bytes_[slot] != bytes || expert_bytes_[in] != bytes)
+            return false;
+        std::memcpy(buffers_[slot].host, src, bytes);
+        experts_[in].store(slot, std::memory_order_release);
+        experts_[out].store(kAbsent, std::memory_order_release);
         return true;
     }
 

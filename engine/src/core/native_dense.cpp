@@ -884,7 +884,8 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
             for (const auto& tensor : g.tensors()) {
                 if (is_in_file_mtp_layer(tensor.name)) continue;
                 std::string dn, inj;
-                if (tensor.type == 8 && tensor.shape.size() == 2 &&
+                const bool quant_hc = tensor.type == 8 || tensor.type == 12 || tensor.type == 13 || tensor.type == 14;
+                if (quant_hc && tensor.shape.size() == 2 &&
                     ((hc_q8_name(tensor.name) && !tensor.name.ends_with("_inject.weight")) ||
                      is_fused_hc_down_inject(tensor, dn, inj)))
                     return true;

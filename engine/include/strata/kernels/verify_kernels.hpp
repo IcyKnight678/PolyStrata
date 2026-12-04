@@ -79,6 +79,9 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// Monotonically raise a mapped host flag from a GPU stream (`atomicMax_system` + `__threadfence_system()`),
+/// avoiding `cudaLaunchHostFunc` WDDM callback overhead on the copy stream.
+void raise_flag_max(uint32_t* flag, uint32_t value, void* stream);
 /// BW-5 (STRATA_L2_PF=1): device ranges to pull into the L2 cache.  `l2_prefetch_ranges` issues a prefetch hint for every
 /// byte of them (`cp.async.bulk.prefetch.L2` on sm_90+, `prefetch.global.L2` below); it reads and writes nothing, so every
 /// value the window computes is unchanged.  A no-op on HIP.
@@ -181,7 +184,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// The same with `dst2` (device memory, may be null): blob k goes to dst2[k] instead where that is not 0
 /// (STRATA_ADAPT_FETCH: a VRAM cache slot).  A separate overload, so the SYCL copy keeps the one above.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
-                 const unsigned long long* dst2);
+                 const unsigned long long* dst2, int blocks = 0);
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,
 /// stream-ordered before the window that reads it, without the copy engine (where the tier's swaps may queue).
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);

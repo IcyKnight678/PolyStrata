@@ -135,6 +135,29 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
                 acc[t] = a;
             }
         }
+    } else if (fast != 0 && n == 2048) {
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) {
+            const int j = lane + 32 * jj;
+            const uint4 wv = __ldg(w4 + j);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (!EXACT_T && t >= T) break;
+                const float* xt = x + (size_t) t * n;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                float a = acc[t];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[t] = a;
+            }
+        }
     } else
     for (int j = lane; j < n / 8; j += 32) {
         const uint4 wv = __ldg(w4 + j);
@@ -647,17 +670,39 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
-    long long kd = -1;
-    uint4* d = nullptr;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long) gridDim.x * blockDim.x) {
-        const long long k = i / per, off = i - k * per;
-        if (k != kd) {   // the blob's target, read once per blob a thread visits
-            kd = k;
-            d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
+    const int count = *n;
+    if (count <= 0) return;
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    const long long stride4 = stride * 4;
+    for (int k = 0; k < count; ++k) {
+        const uint4* __restrict__ s = (const uint4*) src[k];
+        uint4* __restrict__ d = (dst2 != nullptr && dst2[k] != 0) ? (uint4*) dst2[k] : (dst + (long long) k * per);
+        long long off = tid;
+        for (; off + stride * 3 < per; off += stride4) {
+#if !defined(__HIPCC__)
+            const uint4 v0 = __ldcs(s + off);
+            const uint4 v1 = __ldcs(s + off + stride);
+            const uint4 v2 = __ldcs(s + off + stride * 2);
+            const uint4 v3 = __ldcs(s + off + stride * 3);
+#else
+            const uint4 v0 = s[off];
+            const uint4 v1 = s[off + stride];
+            const uint4 v2 = s[off + stride * 2];
+            const uint4 v3 = s[off + stride * 3];
+#endif
+            d[off] = v0;
+            d[off + stride] = v1;
+            d[off + stride * 2] = v2;
+            d[off + stride * 3] = v3;
         }
-        d[off] = ((const uint4*) src[k])[off];
+        for (; off < per; off += stride) {
+#if !defined(__HIPCC__)
+            d[off] = __ldcs(s + off);
+#else
+            d[off] = s[off];
+#endif
+        }
     }
 }
 
@@ -758,14 +803,19 @@ __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
 }  // namespace
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
-                 const unsigned long long* dst2) {
+                 const unsigned long long* dst2, int blocks) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    static const int env_blocks = [] {
+        const char* v = std::getenv("STRATA_FETCH_BLOCKS");
+        return (v && v[0]) ? std::atoi(v) : 0;
+    }();
+    const int nb = env_blocks > 0 ? env_blocks : (blocks > 0 ? blocks : 48 * 8);
+    fetch_blobs_kernel<<<nb, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
-    fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
+    fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr, 0);
 }
 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
@@ -1920,9 +1970,23 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
     check("wait_copy_i32_from_mapped");
 }
 
+__global__ void raise_flag_max_kernel(uint32_t* flag, uint32_t value) {
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600)
+    atomicMax_system(flag, value);
+#else
+    atomicMax(flag, value);
+#endif
+    __threadfence_system();
+}
+
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("wait_flag_ge");
+}
+
+void raise_flag_max(uint32_t* flag, uint32_t value, void* stream) {
+    raise_flag_max_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    check("raise_flag_max");
 }
 
 namespace {

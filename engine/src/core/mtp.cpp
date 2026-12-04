@@ -330,7 +330,20 @@ bool MtpDrafter::make_q4_head(std::string& err) {
         if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
         mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
     }
-    // the Q4_0 rows replace the subset in place (the buffer holds the wider of the two rows: bind, mtp_draft_head_row_cap)
+    // Reallocate dhead_ to exact Q4_0 size when shrinking (e.g. Q6_K 170 MiB -> Q4_0 117 MiB) so the freed VRAM
+    // stays available for verify/graphs/KV; when growing (e.g. IQ4_XS -> Q4_0), bind() already sized dhead_ to fit.
+    const size_t alloc_bytes = (size_t) n_dvocab_ * (size_t) strata::core::mtp_draft_head_row_cap((int64_t) in_row, N, true);
+    if (owns_draft_head_ && dst.size() < alloc_bytes) {
+        void* shrunk = nullptr;
+        cudaFree(dhead_);
+        dhead_ = nullptr;
+        if (cudaMalloc(&shrunk, dst.size()) != cudaSuccess) {
+            err = "mtp: reallocating the Q4_0 draft head";
+            return false;
+        }
+        dhead_ = static_cast<uint8_t*>(shrunk);
+        if (vram_ >= alloc_bytes - dst.size()) vram_ -= (alloc_bytes - dst.size());
+    }
     if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
     dhead_type_ = GGML_Q4_0;
     std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
@@ -776,7 +789,12 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                const uint64_t eff_row = (q4_head_ && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0)
+                                             ? (uint64_t) (g_->n_embd / 32) * 18ull
+                                             : head_row_bytes;
+                bytes += (uint64_t) (size / 4) * eff_row + (uint64_t) size;
+            }
         }
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,

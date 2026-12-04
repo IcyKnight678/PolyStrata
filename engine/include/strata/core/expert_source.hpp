@@ -294,6 +294,8 @@ public:
     virtual bool read_ahead_open() const { return true; }
     /// 0.2.0: the source the Linux file-tier defaults apply to (the GGUF read in place); STRATA_COLD_OVERLAP's default
     virtual bool linux_file_defaults() const { return false; }
+    /// Unbuffered direct-IO file tier: default STRATA_COLD_OVERLAP=1 to overlap SSD reads with CPU compute.
+    virtual bool direct_cold_overlap_default() const { return false; }
     /// 149-cold STRATA_COLD_OVERLAP=3: the last prefetch_begin left this expert unstaged because the page cache holds
     /// all of it (the GGUF read in place): its gate, up and down rows in the mapping.  False: ask `blob`.
     virtual bool zc_roles(int64_t layer, int64_t expert, const uint8_t** p) { (void) layer; (void) expert; (void) p; return false; }
@@ -842,6 +844,18 @@ public:
     uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;
     /// Requires `has_resident(layer, in)`, `!has_resident(layer, out)` and `exchange_buffer(q)` holding out's blob.
     bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q);
+    /// Async D2H exchange fence: when resident_stage_swaps skips its synchronous stream wait and queues a
+    /// stream-ordered write of `target` to `*flag` right after the D2H copies (before H2D), any CPU read of a
+    /// staged override waits on `*flag >= target` without calling into the CUDA driver during a verify window.
+    void set_d2h_fence(volatile const int32_t* flag, int32_t target) {
+        d2h_flag_ = flag;
+        d2h_target_ = target;
+    }
+    void clear_d2h_fence() {
+        d2h_flag_ = nullptr;
+        d2h_target_ = 0;
+    }
+    int64_t d2h_waits() const { return d2h_waits_.load(std::memory_order_relaxed); }
     /// --pipeline-windows: size the exchange table now, so a `stage_exchange` on the adaptive tier's thread never
     /// reallocates it under a concurrent `blob` (the pool reads it while windows are in flight).
     void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
@@ -875,6 +889,12 @@ public:
     /// STRATA_RAM_ADAPT: the same move as replace_resident, but `in` is copied out of the finished stage buffer
     /// a demand read left it in (no file read).  False, nothing changed, when `in` is not staged or still filling.
     bool replace_resident_staged(int64_t layer, int64_t in, int64_t out);
+    /// Zero-IO promotion at a window boundary: moves hot finished stage-cache blobs (usage >= min_usage) into
+    /// untouched cold slots of the same layer in the resident RAM complement (usage <= max_victim_usage),
+    /// freeing the stage slot immediately and never colliding with in-flight GPU exchanges or VRAM experts.
+    int64_t promote_staged_to_resident(const float* usage, const int32_t* host_res,
+                                       float min_usage = 1.5f, float max_victim_usage = 0.25f,
+                                       int max_per_round = 64);
     int64_t ram_adapts() const { return ram_adapts_; }
     int64_t ram_staged() const { return ram_staged_; }   ///< of ram_adapts(): copied out of a stage buffer
     // ---- 149-prefetch (STRATA_RAM_ADAPT2): the same promotion, staged.  `ram_stage` queues the read of `in` on an I/O thread
@@ -1081,6 +1101,7 @@ public:
 #if defined(__linux__)
     bool linux_file_defaults() const override { return !role_ptr_.empty(); }   // the GGUF in place only (measured)
 #endif
+    bool direct_cold_overlap_default() const override { return !direct_.empty(); }
     /// 0.2.1: io prefetch + the decode gate by default also for an experts.bin pack (zero-copy is moot there: its blob is one
     /// contiguous range the kernels already read from the mapping; the COLD_OVERLAP default stays with the GGUF in place).
     /// Measured (RTX 3060, 43 GB pack): 32 GB of RAM decode +20..+34%, 16 GB decode +3..+8% but the cold 4K prompt -4..-6%, so
@@ -1116,11 +1137,23 @@ private:
     uint64_t gate_prev_c_ = 0, gate_prev_u_ = 0;
     int64_t gate_closed_w_ = 0, gate_flips_ = 0;
     std::vector<Fill> async_todo_;
-    std::vector<std::thread> async_th_;
+    std::mutex async_mu_;
+    std::condition_variable async_cv_, async_done_cv_;
+    std::vector<std::thread> async_workers_;
+    uint64_t async_gen_ = 0;
+    size_t async_active_ = 0;
+    size_t async_want_workers_ = 0;
+    bool async_quit_ = false;
+    bool async_direct_ = false;
+    bool async_dec_ = false;
+    void async_worker_loop(size_t worker_id);
+    void async_stop();
     std::atomic<size_t> async_next_{0};
     std::atomic<int64_t> async_end_ns_{0};
     std::chrono::steady_clock::time_point async_t0_{};
     double async_fill_us_ = 0;
+    uint64_t stage_ram_check_ = 0;
+    bool stage_room_ok_ = true;
     /// #286: the blobs from the drive, unbuffered: every role's 4 KiB-aligned window is read at once (overlapped on
     /// Windows, io_submit on Linux) into this thread's aligned buffer, then copied into place.  False when a read fails.
     bool read_direct(const Fill* fills, size_t n) const;
@@ -1298,8 +1331,13 @@ private:
     const uint8_t* xstage_dev_ = nullptr;     ///< the exchange buffers' device alias (soft_commit_exchanges)
     uint8_t* xstage_ = nullptr;               ///< exchange buffers, `xstage_cap_ x xstage_blob_`
     bool xstage_pinned_ = false;
+    bool xstage_registered_ = false;          ///< xstage_ is malloc'd + cudaHostRegister'd (not cudaHostAlloc'd)
     int64_t xstage_cap_ = 0;
     uint64_t xstage_blob_ = 0;
+    volatile const int32_t* d2h_flag_ = nullptr;
+    int32_t d2h_target_ = 0;
+    mutable std::atomic<int64_t> d2h_waits_{0};
+    void wait_d2h_ready() const;
     int64_t exchanges_ = 0;
     std::atomic<int64_t> file_reads_{0};
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)

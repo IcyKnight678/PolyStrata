@@ -80,6 +80,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // regressing partial-VRAM decode by ~5%).
         // STRATA_SM89_PERF=0 and STRATA_DEFAULTS=026 leave it out.
         if (off("STRATA_SM89_PERF") || defaults026) return t;
+        const bool low_vram_ada = adapt_fetch_default_card(major, minor, main_vram_bytes);
         t = {
             {"STRATA_ADAPT_LAG", "2"},
             {"STRATA_ATTN_DAILY", "1"},
@@ -96,10 +97,19 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
-            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
+            {"STRATA_PREFILL_CPU_SHARE_NT", low_vram_ada ? "8" : "32"},
+            {"STRATA_PREFILL_CPU_SHARE_MAX", low_vram_ada ? "512" : "6144"},
+            {"STRATA_VERIFY_DEVICE_PLAN", "1"},
+            {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_MMVF_ROWS", "1"},
+            {"STRATA_TSUM", "1"},
+            {"STRATA_SH_STREAM", "1"},
+            {"STRATA_FUSE_HITS", "1"},
+            {"STRATA_SCORES_HALVE", "1"},
+            {"STRATA_SCORES_THREAD", "1"},
+            {"STRATA_TOPK_SAMPLE", "1"},
         };
-        if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
+        if (low_vram_ada) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 12 && mn == 0) {
         // RTX 50 / PRO Blackwell (compute capability 12.0; a gfx12 HIP card reports 12.0 too, but this table is applied by the CUDA build only).  STRATA_SM120_PERF=0 and STRATA_DEFAULTS=026 leave it out.
