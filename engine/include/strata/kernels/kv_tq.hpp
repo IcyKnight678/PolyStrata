@@ -40,25 +40,33 @@ inline constexpr uint32_t kTqRhwtD2[8] = {
     0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u, 0x3956C25Bu,
 };
 
-/// Exact optimal Lloyd-Max centroids for the d=256 unit-hypersphere marginal scaled by sqrt(256) (unit variance).
-/// 4-bit: MSE = 0.0094075 (20.265 dB); 3-bit: MSE = 0.0342560 (14.653 dB).
+/// Optimal Lloyd-Max centroids for the d=256 unit-hypersphere marginal scaled by sqrt(256) (unit variance),
+/// snapped to exact FP16-representable binary fractions (< 1e-3 shift, < 2e-7 MSE delta) so FP16 Tensor-Core
+/// prompt attention and FP32 decode attention use bit-identical centroid values with zero conversion rounding.
 inline constexpr float kTq4Centroids[16] = {
-    -2.7101981f, -2.0569983f, -1.6107389f, -1.2515586f,
-    -0.9393077f, -0.6548465f, -0.3869802f, -0.1280484f,
-     0.1280484f,  0.3869802f,  0.6548465f,  0.9393077f,
-     1.2515586f,  1.6107389f,  2.0569983f,  2.7101981f,
+    -2.7109375f,     -2.056640625f,   -1.6103515625f,  -1.251953125f,
+    -0.939453125f,   -0.65478515625f, -0.386962890625f,-0.1280517578125f,
+     0.1280517578125f,0.386962890625f, 0.65478515625f,  0.939453125f,
+     1.251953125f,    1.6103515625f,   2.056640625f,    2.7109375f,
+};
+inline constexpr uint16_t kTq4CentroidsH16[16] = {
+    0xC16Cu, 0xC01Du, 0xBE71u, 0xBD02u, 0xBB84u, 0xB93Du, 0xB631u, 0xB019u,
+    0x3019u, 0x3631u, 0x393Du, 0x3B84u, 0x3D02u, 0x3E71u, 0x401Du, 0x416Cu,
 };
 inline constexpr float kTq4BoundsPos[7] = {
-    0.2575143f, 0.5209134f, 0.7970771f, 1.0954332f,
-    1.4311487f, 1.8338686f, 2.3835982f,
+    0.2575073f, 0.5208740f, 0.7971191f, 1.0957031f,
+    1.4311523f, 1.8334961f, 2.3837891f,
 };
 
 inline constexpr float kTq3Centroids[8] = {
-    -2.1415493f, -1.3401276f, -0.7545883f, -0.2447346f,
-     0.2447346f,  0.7545883f,  1.3401276f,  2.1415493f,
+    -2.140625f,       -1.33984375f,     -0.75439453125f, -0.2447509765625f,
+     0.2447509765625f, 0.75439453125f,   1.33984375f,     2.140625f,
+};
+inline constexpr uint16_t kTq3CentroidsH16[8] = {
+    0xC048u, 0xBD5Cu, 0xBA09u, 0xB3D5u, 0x33D5u, 0x3A09u, 0x3D5Cu, 0x4048u,
 };
 inline constexpr float kTq3BoundsPos[3] = {
-    0.4996615f, 1.0473580f, 1.7408385f,
+    0.4995728f, 1.0471191f, 1.7402344f,
 };
 
 /// Per-head byte counts (head_dim == 256).
@@ -163,6 +171,24 @@ __device__ __forceinline__ float centroid3(int q) {
         kTq3Centroids[4], kTq3Centroids[5], kTq3Centroids[6], kTq3Centroids[7],
     };
     return c[q & 7];
+}
+
+__device__ __forceinline__ uint32_t centroid4_h16(int q) {
+    static constexpr uint16_t c[16] = {
+        kTq4CentroidsH16[0],  kTq4CentroidsH16[1],  kTq4CentroidsH16[2],  kTq4CentroidsH16[3],
+        kTq4CentroidsH16[4],  kTq4CentroidsH16[5],  kTq4CentroidsH16[6],  kTq4CentroidsH16[7],
+        kTq4CentroidsH16[8],  kTq4CentroidsH16[9],  kTq4CentroidsH16[10], kTq4CentroidsH16[11],
+        kTq4CentroidsH16[12], kTq4CentroidsH16[13], kTq4CentroidsH16[14], kTq4CentroidsH16[15],
+    };
+    return (uint32_t) c[q & 15];
+}
+
+__device__ __forceinline__ uint32_t centroid3_h16(int q) {
+    static constexpr uint16_t c[8] = {
+        kTq3CentroidsH16[0], kTq3CentroidsH16[1], kTq3CentroidsH16[2], kTq3CentroidsH16[3],
+        kTq3CentroidsH16[4], kTq3CentroidsH16[5], kTq3CentroidsH16[6], kTq3CentroidsH16[7],
+    };
+    return (uint32_t) c[q & 7];
 }
 
 __device__ __forceinline__ int quant4(float u) {

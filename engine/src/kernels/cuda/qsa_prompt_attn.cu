@@ -11,6 +11,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -93,20 +94,28 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): mode 1 with a scale per 32 values - each q4_0 block's codes enter as exact
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
+// KV_MODE 5 (tq4), 6 (tq35), 7 (tq4p): TurboQuant KV (kv_tq.hpp) — centroids dequantized into FP16 K/V sharing
+// one buffer (keeping SMEM <= 46 KB so 2 blocks/SM fit on sm_89); modes 6 and 7 also compute q2 = R2(q1) once per
+// block and add the unbiased 1-bit QJL inner-product residual via a second FP16 MMA pass reusing the K buffer.
 template <int KV_MODE, bool PF = false>
 struct Smem {
-    using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
+    static constexpr bool IS_TQ = (KV_MODE == 5 || KV_MODE == 6 || KV_MODE == 7);
+    static constexpr bool TQ_QJL = (KV_MODE == 6 || KV_MODE == 7);
+    using KElem = typename std::conditional<KV_MODE == 0 || IS_TQ, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
-    static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
+    static constexpr int KROW = (KV_MODE == 0 || IS_TQ) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
     static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
     __half qh[16][QS];
     __half ql[16][QS];
-    // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
-    // after the scores (prompt_attn_kernel).  37.9 -> 29.2 KB: two blocks fit an SM's 64 KB on Turing instead of one.
-    struct Rows { KElem k[CH][KROW]; VElem v[CH][VROW]; };
-    struct SharedRows { union { KElem k[CH][KROW]; VElem v[CH][VROW]; }; };
-    typename std::conditional<KV_MODE == 1 && PF, SharedRows, Rows>::type kv;
+    struct Q2Buf { alignas(16) __half q2[16][QS]; float gamma[CH]; };
+    struct EmptyQ2 {};
+    alignas(16) typename std::conditional<TQ_QJL, Q2Buf, EmptyQ2>::type tq2;
+    // int8 K/V (mode 1 + PF) and TurboQuant (modes 5..7): K is read only by scores and V only by p.v, so they share
+    // one buffer - V is stored over K after scores finish.
+    struct Rows { alignas(16) KElem k[CH][KROW]; alignas(16) VElem v[CH][VROW]; };
+    struct SharedRows { union { alignas(16) KElem k[CH][KROW]; alignas(16) VElem v[CH][VROW]; }; };
+    alignas(16) typename std::conditional<(KV_MODE == 1 && PF) || IS_TQ, SharedRows, Rows>::type kv;
     float ks[CH][NG];
     float vs[CH][NG];
     float s[16][CH + 1];
@@ -143,15 +152,41 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     if (lane == 0) S.qmax[warp] = qm;
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    constexpr bool IS_TQ = Smem<KV_MODE, PF>::IS_TQ;
+    constexpr bool TQ_QJL = Smem<KV_MODE, PF>::TQ_QJL;
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);                 // qm < 2^qe
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
+    const float q2down = ldexpf(scale_log2 * kTqQjlConst, qe - 10);
     for (int i = t; i < 16 * HD; i += THREADS) {
         const int h = i / HD, d = i % HD;
         const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
+    }
+    if constexpr (TQ_QJL) {
+        // Precompute q2 = R2(q1) * 2^(10 - qe) once per block (Cauchy-Schwarz guarantees |q2| <= 16 * 1024 = 16384).
+        const float q2up = ldexpf(1.0f, 10 - qe);
+        const int d0 = lane * 8;
+        for (int h = warp; h < G; h += 4) {
+            const float4 qa = *reinterpret_cast<const float4*>(q + (size_t) h * HD + d0);
+            const float4 qb = *reinterpret_cast<const float4*>(q + (size_t) h * HD + d0 + 4);
+            float reg[8] = {
+                qa.x * q2up * tq_dev::sign_d2(d0 + 0), qa.y * q2up * tq_dev::sign_d2(d0 + 1),
+                qa.z * q2up * tq_dev::sign_d2(d0 + 2), qa.w * q2up * tq_dev::sign_d2(d0 + 3),
+                qb.x * q2up * tq_dev::sign_d2(d0 + 4), qb.y * q2up * tq_dev::sign_d2(d0 + 5),
+                qb.z * q2up * tq_dev::sign_d2(d0 + 6), qb.w * q2up * tq_dev::sign_d2(d0 + 7),
+            };
+            tq_dev::fwht256_contig_warp(reg, lane);
+            uint4 out;
+            out.x = pack_h2(reg[0], reg[1]);
+            out.y = pack_h2(reg[2], reg[3]);
+            out.z = pack_h2(reg[4], reg[5]);
+            out.w = pack_h2(reg[6], reg[7]);
+            *reinterpret_cast<uint4*>(&S.tq2.q2[h][d0]) = out;
+        }
+        for (int i = t; i < (16 - G) * HD; i += THREADS) S.tq2.q2[G + i / HD][i % HD] = __half(0);
     }
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
 
@@ -216,7 +251,43 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (IS_TQ) {
+            // TurboQuant K MSE centroids into FP16 S.kv.k (V is gathered into the shared buffer after scores finish)
+            for (int i = t; i < CH * 32; i += THREADS) {
+                const int c = i >> 5, l = i & 31;
+                const long long r = S.row[c];
+                uint4 out = make_uint4(0, 0, 0, 0);
+                if (r >= 0) {
+                    if constexpr (KV_MODE == 5 || KV_MODE == 7) {
+                        constexpr int k_stride = (KV_MODE == 5) ? 128 : 160;
+                        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(p.k_q4 + r * k_stride + l * 4));
+                        out.x = tq_dev::centroid4_h16((int) (w & 15u))        | (tq_dev::centroid4_h16((int) ((w >> 4) & 15u)) << 16);
+                        out.y = tq_dev::centroid4_h16((int) ((w >> 8) & 15u)) | (tq_dev::centroid4_h16((int) ((w >> 12) & 15u)) << 16);
+                        out.z = tq_dev::centroid4_h16((int) ((w >> 16) & 15u))| (tq_dev::centroid4_h16((int) ((w >> 20) & 15u)) << 16);
+                        out.w = tq_dev::centroid4_h16((int) ((w >> 24) & 15u))| (tq_dev::centroid4_h16((int) ((w >> 28) & 15u)) << 16);
+                    } else {   // KV_MODE == 6 (tq35): 3 bit-planes
+                        const uint8_t* kp = p.k_q4 + r * 128;
+                        const uint8_t b0 = __ldg(kp + l), b1 = __ldg(kp + 32 + l), b2 = __ldg(kp + 64 + l);
+                        uint32_t ch[8];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int q3 = ((b0 >> j) & 1) | (((b1 >> j) & 1) << 1) | (((b2 >> j) & 1) << 2);
+                            ch[j] = tq_dev::centroid3_h16(q3);
+                        }
+                        out.x = ch[0] | (ch[1] << 16); out.y = ch[2] | (ch[3] << 16);
+                        out.z = ch[4] | (ch[5] << 16); out.w = ch[6] | (ch[7] << 16);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&S.kv.k[c][l * 8]) = out;
+            }
+            if (t < CH) {
+                const long long r = S.row[t];
+                const float ks = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + (TQ_QJL ? r * 2 : r)))) : 0.0f;
+                S.ks[t][0] = S.ks[t][1] = S.ks[t][2] = S.ks[t][3] = ks;
+                if constexpr (TQ_QJL)
+                    S.tq2.gamma[t] = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * 2 + 1))) : 0.0f;
+            }
+        } else if constexpr (KV_MODE == 4) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
             // one), its fp16 scale goes to ks/vs
@@ -338,7 +409,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (KV_MODE != 0 && !IS_TQ) {   // modes 1, 3, 4: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -357,12 +428,96 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 sc[3] = fmaf(tg[3], s1, sc[3]);
             }
             const int c = cb + 2 * tig;
-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            const bool ok0 = c < nh && (!IS_TQ || S.row[c] >= 0);
+            const bool ok1 = c + 1 < nh && (!IS_TQ || S.row[c + 1] >= 0);
+            S.s[gid][c] = ok0 ? sc[0] * qdown : -INFINITY;
+            S.s[gid][c + 1] = ok1 ? sc[1] * qdown : -INFINITY;
+            S.s[gid + 8][c] = ok0 ? sc[2] * qdown : -INFINITY;
+            S.s[gid + 8][c + 1] = ok1 ? sc[3] * qdown : -INFINITY;
+        }
+        if constexpr (TQ_QJL) {
+            // Unbiased 1-bit QJL residual inner product on Tensor Cores, reusing S.kv.k for +-1.0h sign rows.
+            __syncthreads();
+            constexpr int k_stride = (KV_MODE == 6) ? 128 : 160;
+            constexpr int qjl_off = (KV_MODE == 6) ? 96 : 128;
+            for (int i = t; i < CH * 32; i += THREADS) {
+                const int c = i >> 5, l = i & 31;
+                const long long r = S.row[c];
+                uint4 out = make_uint4(0, 0, 0, 0);
+                if (r >= 0) {
+                    const uint8_t sb = __ldg(p.k_q4 + r * k_stride + qjl_off + l);
+                    auto hbit = [](uint8_t b, int bit) -> uint32_t { return ((b >> bit) & 1u) ? 0x3C00u : 0xBC00u; };
+                    out.x = hbit(sb, 0) | (hbit(sb, 1) << 16);
+                    out.y = hbit(sb, 2) | (hbit(sb, 3) << 16);
+                    out.z = hbit(sb, 4) | (hbit(sb, 5) << 16);
+                    out.w = hbit(sb, 6) | (hbit(sb, 7) << 16);
+                }
+                *reinterpret_cast<uint4*>(&S.kv.k[c][l * 8]) = out;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int nt = 0; nt < CH / 32; ++nt) {
+                const int cb = (warp + 4 * nt) * 8;
+                float tg[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int k0 = 0; k0 < HD; k0 += 16) {
+                    uint32_t a[4], b[2];
+                    a[0] = *reinterpret_cast<const uint32_t*>(&S.tq2.q2[gid][k0 + 2 * tig]);
+                    a[1] = *reinterpret_cast<const uint32_t*>(&S.tq2.q2[gid + 8][k0 + 2 * tig]);
+                    a[2] = *reinterpret_cast<const uint32_t*>(&S.tq2.q2[gid][k0 + 2 * tig + 8]);
+                    a[3] = *reinterpret_cast<const uint32_t*>(&S.tq2.q2[gid + 8][k0 + 2 * tig + 8]);
+                    b[0] = *reinterpret_cast<const uint32_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]);
+                    b[1] = *reinterpret_cast<const uint32_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]);
+                    mma16816(tg, a, b);
+                }
+                const int c = cb + 2 * tig;
+                if (c < nh && S.row[c] >= 0) {
+                    const float g0 = S.tq2.gamma[c] * q2down;
+                    S.s[gid][c] = fmaf(tg[0], g0, S.s[gid][c]);
+                    S.s[gid + 8][c] = fmaf(tg[2], g0, S.s[gid + 8][c]);
+                }
+                if (c + 1 < nh && S.row[c + 1] >= 0) {
+                    const float g1 = S.tq2.gamma[c + 1] * q2down;
+                    S.s[gid][c + 1] = fmaf(tg[1], g1, S.s[gid][c + 1]);
+                    S.s[gid + 8][c + 1] = fmaf(tg[3], g1, S.s[gid + 8][c + 1]);
+                }
+            }
         }
         __syncthreads();
+        if constexpr (IS_TQ) {
+            // Scores are done with S.kv.k: gather V MSE centroids into the shared buffer before softmax's barrier.
+            for (int i = t; i < CH * 32; i += THREADS) {
+                const int c = i >> 5, l = i & 31;
+                const long long r = S.row[c];
+                uint4 out = make_uint4(0, 0, 0, 0);
+                if (r >= 0) {
+                    if constexpr (KV_MODE == 5 || KV_MODE == 7) {
+                        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(p.v_q4 + r * 128 + l * 4));
+                        out.x = tq_dev::centroid4_h16((int) (w & 15u))        | (tq_dev::centroid4_h16((int) ((w >> 4) & 15u)) << 16);
+                        out.y = tq_dev::centroid4_h16((int) ((w >> 8) & 15u)) | (tq_dev::centroid4_h16((int) ((w >> 12) & 15u)) << 16);
+                        out.z = tq_dev::centroid4_h16((int) ((w >> 16) & 15u))| (tq_dev::centroid4_h16((int) ((w >> 20) & 15u)) << 16);
+                        out.w = tq_dev::centroid4_h16((int) ((w >> 24) & 15u))| (tq_dev::centroid4_h16((int) ((w >> 28) & 15u)) << 16);
+                    } else {   // KV_MODE == 6 (tq35): 3 bit-planes
+                        const uint8_t* vp = p.v_q4 + r * 96;
+                        const uint8_t b0 = __ldg(vp + l), b1 = __ldg(vp + 32 + l), b2 = __ldg(vp + 64 + l);
+                        uint32_t ch[8];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int q3 = ((b0 >> j) & 1) | (((b1 >> j) & 1) << 1) | (((b2 >> j) & 1) << 2);
+                            ch[j] = tq_dev::centroid3_h16(q3);
+                        }
+                        out.x = ch[0] | (ch[1] << 16); out.y = ch[2] | (ch[3] << 16);
+                        out.z = ch[4] | (ch[5] << 16); out.w = ch[6] | (ch[7] << 16);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&S.kv.v[c][l * 8]) = out;
+            }
+            if (t < CH) {
+                const long long r = S.row[t];
+                const float vs = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r))) : 0.0f;
+                S.vs[t][0] = S.vs[t][1] = S.vs[t][2] = S.vs[t][3] = vs;
+            }
+        }
         if constexpr (PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
@@ -2519,7 +2674,17 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
-    if (pools.kv_tq != 0) return false;   // TurboQuant: use decode attention batch (exact QJL + Lloyd-Max)
+    if (pools.kv_tq != 0) {
+        static const bool tq_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_TQ");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (tq_off || volta || !pools.k_q4 || !pools.v_q4 || !pools.k_scale || !pools.v_scale) return false;
+        if (pools.kv_tq == kKvTq4) return launch<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (pools.kv_tq == kKvTq35) return launch<6>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (pools.kv_tq == kKvTq4P) return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return false;
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");

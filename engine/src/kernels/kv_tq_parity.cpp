@@ -10,6 +10,7 @@
 #include "strata/kernels/kv_tq.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
 
 #include <cuda_runtime.h>
 
@@ -321,6 +322,32 @@ void test_mode(int mode, const char* name, std::mt19937& rng) {
         ++g_fail;
     } else {
         std::printf("  [OK] daily=0 vs daily=1 parity (max_diff=%e)\n", d01);
+    }
+
+    // Verify FP16 Tensor-Core prompt attention (`qsa_prompt_attn_batch`) matches decode attention & CPU ref!
+    {
+        float* d_pattn = dalloc<float>((size_t) n_head * 256);
+        const bool ok_tc = k::qsa_prompt_attn_batch(d_Q, pools, d_ids, d_step, cap, s, d_pattn, 1, nullptr);
+        ck(cudaDeviceSynchronize(), "qsa_prompt_attn_batch");
+        if (!ok_tc) {
+            std::fprintf(stderr, "FAIL [%s]: qsa_prompt_attn_batch declined TurboQuant!\n", name);
+            ++g_fail;
+        } else {
+            std::vector<float> h_pout((size_t) n_head * 256);
+            ck(cudaMemcpy(h_pout.data(), d_pattn, h_pout.size() * 4, cudaMemcpyDeviceToHost), "D2H pattn");
+            double dp = 0.0, dpref = 0.0;
+            for (size_t i = 0; i < h_pout.size(); ++i) {
+                dp = std::max(dp, (double) std::fabs(h_pout[i] - h_out0[i]));
+                dpref = std::max(dpref, (double) std::fabs(h_pout[i] - ref_out[i]));
+            }
+            if (dp > 5e-3 || !std::isfinite(dp)) {
+                std::fprintf(stderr, "FAIL [%s]: prompt_attn TC max_diff=%e vs decode (vs ref=%e)\n", name, dp, dpref);
+                ++g_fail;
+            } else {
+                std::printf("  [OK] prompt_attn Tensor-Core matches decode (max_diff=%e, vs CPU ref=%e)\n", dp, dpref);
+            }
+        }
+        cudaFree(d_pattn);
     }
 
     // Verify KV streaming (host pinned -> VRAM slots via kv_stream_resolve) produces identical output
