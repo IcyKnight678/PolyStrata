@@ -193,7 +193,7 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
-    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0, is_causal_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -246,8 +246,8 @@ private:
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        void truncate(int64_t keep, int n_embd = 2560);   ///< forget the rows of positions >= keep
+        LogChunk& writable(size_t chunk, int n_embd = 2560);   ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
