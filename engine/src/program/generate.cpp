@@ -12204,6 +12204,7 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
+        strata::core::pin_reserve_take();
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -12233,6 +12234,7 @@ int main(int argc, char** argv) {
             else
                 err = whole_err + "; " + err;
         }
+        strata::core::pin_reserve_release_soft();
         // the startup reads are done: the view of experts.bin back, the file tier as chosen above
         bool startup_kept = false;
         if (src.startup_unbuffered()) {

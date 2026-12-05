@@ -4634,7 +4634,7 @@ bool FileExpertSource::pin_cache_complement(
                             cudaGetDeviceProperties(&prop, cur_dev) == cudaSuccess &&
                             strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why)) {
                             const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
-                            const uint64_t reserve = (r != nullptr && *r != '\0' ? std::strtoull(r, nullptr, 10) : 2048ull) << 20;
+                            const uint64_t reserve = (r != nullptr && *r != '\0' ? std::strtoull(r, nullptr, 10) : 1536ull) << 20;
                             const uint64_t left = seg_budget > seg_usage ? seg_budget - seg_usage : 0;
                             const uint64_t safe = left > reserve ? left - reserve : 0;
                             if (safe > 0 && safe < eff_cap) eff_cap = safe;
@@ -4679,11 +4679,19 @@ bool FileExpertSource::pin_cache_complement(
                 }
                 if (!paced) lock_off = partial_pin;
                 // (paced: lock_off was set above)
+                // On Windows, once partial_pin already registered a prefix up to the WDDM shared-segment
+                // reserve, VirtualLock on the leftover tail eats into the OS's locked-page headroom and
+                // starves post-complement cudaHostAlloc calls (e.g. Verifier mapped staging).
+#if defined(_WIN32)
+                const bool lock_tail = lock_off < bytes && (paced || partial_pin == 0);
+#else
+                const bool lock_tail = lock_off < bytes;
+#endif
                 const strata::platform::LockResult lr =
-                    lock_off < bytes ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
-                                     : strata::platform::LockResult{true, 0, ""};
+                    lock_tail ? strata::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off)
+                              : strata::platform::LockResult{true, 0, lock_off < bytes ? "tail left pageable" : ""};
                 locked = lr.locked_bytes;
-                note += (note.empty() ? "" : "; ") + lr.note;
+                if (!lr.note.empty()) note += (note.empty() ? "" : "; ") + lr.note;
             }
         }
         host = (const uint8_t*) arena;
